@@ -48,7 +48,7 @@ func (c *Client) Subscribe(ctx context.Context, params *SubscriptionParameters, 
 	stats.Subscription().Add("Count", 1)
 
 	// start the publish loop if it isn't already running
-	c.resumech <- struct{}{}
+	c.resumeSubscriptions(ctx)
 
 	sub := &Subscription{
 		SubscriptionID:            res.SubscriptionID,
@@ -389,68 +389,96 @@ func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, noti
 	}
 }
 
-// pauseSubscriptions suspends the publish loop by signalling the pausech.
+// pauseSubscriptions suspends the publish loop.
 // It has no effect if the publish loop is already paused.
 func (c *Client) pauseSubscriptions(ctx context.Context) {
-	select {
-	case <-ctx.Done():
-	case c.pausech <- struct{}{}:
-	}
+	c.publishMu.Lock()
+	c.publishPaused = true
+	c.publishMu.Unlock()
+	c.wakePublishLoop()
 }
 
-// resumeSubscriptions restarts the publish loop by signalling the resumech.
+// resumeSubscriptions restarts the publish loop.
 // It has no effect if the publish loop is not paused.
 func (c *Client) resumeSubscriptions(ctx context.Context) {
+	c.publishMu.Lock()
+	c.publishPaused = false
+	c.publishResumes++
+	c.publishMu.Unlock()
+	c.wakePublishLoop()
+}
+
+// pauseSubscriptionsUnlessResumedSince pauses the publish loop unless it was
+// resumed after the publish loop read resumes from publishState.
+func (c *Client) pauseSubscriptionsUnlessResumedSince(resumes uint64) {
+	c.publishMu.Lock()
+	if c.publishResumes == resumes {
+		c.publishPaused = true
+	}
+	c.publishMu.Unlock()
+}
+
+// publishState returns whether the publish loop is paused and how often it
+// has been resumed.
+func (c *Client) publishState() (paused bool, resumes uint64) {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	return c.publishPaused, c.publishResumes
+}
+
+// wakePublishLoop wakes a paused publish loop so that it reads the new state.
+// A pending wake-up is enough: the loop reads the latest state when it wakes.
+func (c *Client) wakePublishLoop() {
 	select {
-	case <-ctx.Done():
-	case c.resumech <- struct{}{}:
+	case c.publishWake <- struct{}{}:
+	default:
 	}
 }
 
 // monitorSubscriptions sends publish requests and handles publish responses
 // for all active subscriptions.
 func (c *Client) monitorSubscriptions(ctx context.Context) {
+	c.runPublishLoop(ctx, c.publish)
+}
+
+// runPublishLoop calls publish while the publish loop is not paused.
+//
+// Pausing and resuming change state that the loop reads before every
+// Publish, rather than sending signals the loop has to receive in order:
+// with two signal channels, a resume sent before the loop started (Subscribe
+// right after Connect, while the NewClient pause was still unread) could be
+// taken before that pause and the loop then stayed paused for good, so the
+// client never sent a single Publish request.
+func (c *Client) runPublishLoop(ctx context.Context, publish func(context.Context) error) {
 	dlog := debug.NewPrefixLogger("sub: ")
 	defer dlog.Print("done")
 
-publish:
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			dlog.Println("ctx.Done()")
 			return
+		}
 
-		case <-c.resumech:
-			dlog.Print("resume")
-			// ignore since not paused
-
-		case <-c.pausech:
-			dlog.Print("pause")
-			for {
-				select {
-				case <-ctx.Done():
-					dlog.Print("pause: ctx.Done()")
-					return
-
-				case <-c.resumech:
-					dlog.Print("pause: resume")
-					continue publish
-
-				case <-c.pausech:
-					dlog.Print("pause: pause")
-					// ignore since already paused
-				}
+		paused, resumes := c.publishState()
+		if paused {
+			dlog.Print("paused")
+			select {
+			case <-ctx.Done():
+				dlog.Print("pause: ctx.Done()")
+				return
+			case <-c.publishWake:
+				// read the state again
 			}
+			continue
+		}
 
-		default:
-			// send publish request and handle response
-			//
-			// publish() blocks until a PublishResponse
-			// is received or the context is cancelled.
-			if err := c.publish(ctx); err != nil {
-				dlog.Print("error: ", err.Error())
-				c.pauseSubscriptions(ctx)
-			}
+		// send publish request and handle response
+		//
+		// publish() blocks until a PublishResponse
+		// is received or the context is cancelled.
+		if err := publish(ctx); err != nil {
+			dlog.Print("error: ", err.Error())
+			c.pauseSubscriptionsUnlessResumedSince(resumes)
 		}
 	}
 }

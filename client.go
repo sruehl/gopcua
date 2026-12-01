@@ -166,11 +166,20 @@ type Client struct {
 	// for all active subscriptions.
 	pendingAcks []*ua.SubscriptionAcknowledgement
 
-	// pausech pauses the subscription publish loop
-	pausech chan struct{}
+	// publishMu guards publishPaused and publishResumes.
+	publishMu sync.Mutex
 
-	// resumech resumes subscription publish loop
-	resumech chan struct{}
+	// publishPaused is whether the subscription publish loop is paused. It is
+	// state rather than a signal: the latest pause or resume wins, whenever
+	// the publish loop gets to look at it.
+	publishPaused bool
+
+	// publishResumes counts resumes, so that a failed Publish does not pause
+	// the loop again when a resume arrived while that Publish was in flight.
+	publishResumes uint64
+
+	// publishWake wakes the paused publish loop after publishPaused changed.
+	publishWake chan struct{}
 
 	// mcancel stops subscription publish loop
 	mcancel func()
@@ -216,8 +225,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		sechanErr:   make(chan error, 1),
 		subs:        make(map[uint32]*Subscription),
 		pendingAcks: make([]*ua.SubscriptionAcknowledgement, 0),
-		pausech:     make(chan struct{}, 2),
-		resumech:    make(chan struct{}, 2),
+		publishWake: make(chan struct{}, 1),
 		stateCh:     cfg.stateCh,
 		stateFunc:   cfg.stateFunc,
 	}

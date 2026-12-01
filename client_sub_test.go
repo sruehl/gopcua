@@ -246,3 +246,124 @@ func TestRepublishOrRecreateSubscriptions(t *testing.T) {
 		require.Equal(t, []uint32{6647}, c.SubscriptionIDs())
 	})
 }
+
+// runPublishLoopUntil runs the publish loop with publish until stop is closed
+// and returns once the loop has returned.
+func runPublishLoopUntil(t *testing.T, c *Client, publish func(context.Context) error) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.runPublishLoop(ctx, publish)
+	}()
+	return func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the publish loop did not return after its context was cancelled")
+		}
+	}
+}
+
+// A Subscribe right after Connect resumes the publish loop before its
+// goroutine may have run. The loop must still start publishing: with the
+// pause from NewClient and the resume both pending, it used to pick one at
+// random and, taking the resume first, stay paused for good.
+func TestPublishLoop_ResumedBeforeTheLoopRuns(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		c, err := NewClient("opc.tcp://example.com:4840")
+		require.NoError(t, err)
+		c.resumeSubscriptions(context.Background())
+
+		published := make(chan struct{}, 1)
+		stop := runPublishLoopUntil(t, c, func(ctx context.Context) error {
+			select {
+			case published <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		select {
+		case <-published:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("run %d: the publish loop stayed paused after a resume", i)
+		}
+		stop()
+	}
+}
+
+// A Publish that fails pauses the loop, but not when the loop was resumed
+// while that Publish was in flight (a reconnect that finished meanwhile).
+func TestPublishLoop_ResumeDuringAFailedPublishKeepsPublishing(t *testing.T) {
+	c, err := NewClient("opc.tcp://example.com:4840")
+	require.NoError(t, err)
+	c.resumeSubscriptions(context.Background())
+
+	calls := make(chan int, 2)
+	n := 0
+	stop := runPublishLoopUntil(t, c, func(ctx context.Context) error {
+		n++
+		if n == 1 {
+			c.resumeSubscriptions(ctx)
+			return ua.StatusBadServerNotConnected
+		}
+		select {
+		case calls <- n:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	defer stop()
+	select {
+	case got := <-calls:
+		require.Equal(t, 2, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the failed Publish paused the loop although it was resumed meanwhile")
+	}
+}
+
+// A failed Publish without a resume since pauses the loop until the next
+// resume.
+func TestPublishLoop_FailedPublishPausesUntilResumed(t *testing.T) {
+	c, err := NewClient("opc.tcp://example.com:4840")
+	require.NoError(t, err)
+	c.resumeSubscriptions(context.Background())
+
+	calls := make(chan int, 4)
+	var mu sync.Mutex
+	n := 0
+	stop := runPublishLoopUntil(t, c, func(ctx context.Context) error {
+		mu.Lock()
+		n++
+		got := n
+		mu.Unlock()
+		calls <- got
+		if got == 1 {
+			return ua.StatusBadServerNotConnected
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	defer stop()
+	require.Equal(t, 1, <-calls)
+	require.Eventually(t, func() bool {
+		paused, _ := c.publishState()
+		return paused
+	}, 5*time.Second, time.Millisecond, "a failed Publish must pause the loop")
+	select {
+	case got := <-calls:
+		t.Fatalf("publish call %d while paused", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	c.resumeSubscriptions(context.Background())
+	select {
+	case got := <-calls:
+		require.Equal(t, 2, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the publish loop did not resume")
+	}
+}
